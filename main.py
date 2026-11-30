@@ -627,7 +627,7 @@ def new_code() -> str:
 
 
 def clean_name(name: str, fallback: str) -> str:
-    n = " ".join((name or "").split())[:14]
+    n = " ".join((name or "").split())[:18]
     return n or fallback
 
 
