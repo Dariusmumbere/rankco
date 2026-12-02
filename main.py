@@ -57,6 +57,17 @@ Features (all over the same WebSocket style as before)
                    Online matches: WebSocket message {"type":"action","action":{"type":"topup","n":5}} moves coins from the
                    wallet into the match (logged like every other move).  Not allowed in tournament matches.
 
+ACCOUNTS (v2.2)  every wallet / purchase belongs to a signed-in account (email + password, optional Google sign-in)
+                     POST /api/auth/register {email,password,name}   POST /api/auth/login {email,password}
+                     POST /api/auth/google {credential}              GET  /api/auth/me     POST /api/auth/logout
+                     POST /api/auth/forgot {email}  /  POST /api/auth/reset {email,code,password}   (reset code is e-mailed)
+                     GET  /api/auth/config           {google_client_id, email_reset}
+                   The browser sends  Authorization: Bearer <token>.  Passwords are stored as salted scrypt hashes, session
+                   tokens only as SHA-256 hashes.  Signed-in players also keep their leader-board rating on every device.
+                   Optional env:  GOOGLE_CLIENT_ID  (enables "Continue with Google")
+                                  SMTP_HOST SMTP_PORT(587) SMTP_USER SMTP_PASS SMTP_FROM   (enables password-reset e-mails;
+                                  Brevo, Gmail app-password, Resend SMTP ... any SMTP account works)
+
 Pesapal environment variables (never put the keys in the code)
   PESAPAL_CONSUMER_KEY / PESAPAL_CONSUMER_SECRET   your Pesapal API 3.0 credentials
   PESAPAL_ENV        "live" (default) or "sandbox"
@@ -77,6 +88,9 @@ import logging
 import os
 import re
 import secrets
+import smtplib
+import ssl
+from email.message import EmailMessage
 import time
 import unicodedata
 import urllib.error
@@ -87,7 +101,7 @@ from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import asyncpg
-from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from starlette.websockets import WebSocketDisconnect
@@ -101,7 +115,7 @@ DISCONNECTS = (WebSocketDisconnect, WebSocketDisconnected)
 log = logging.getLogger("rankco")
 logging.basicConfig(level=logging.INFO)
 
-SERVER_VERSION = "2.1"
+SERVER_VERSION = "2.2"
 COLORS = ["blue", "red", "green", "orange"]            # same order as the engine
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # no 0/O/1/I
 CODE_LEN = 5
@@ -164,6 +178,12 @@ BOARD: "dict[str, dict]" = {}
 WALLET: "dict[str, dict]" = {}
 ORDERS: "dict[str, dict]" = {}
 MONEY_LOCK = asyncio.Lock()
+USERS: "dict[str, dict]" = {}            # memory-only fallback (no database): id -> user
+SESSIONS: "dict[str, dict]" = {}         # th -> {uid, expires}
+RESETS: "dict[str, dict]" = {}           # email -> {ch, expires, tries}
+SESSION_DAYS = 90
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
 PP_TOKEN = {"t": "", "exp": 0.0}
 PP_IPN = {"id": os.getenv("PESAPAL_IPN_ID", "").strip()}
 LOAD_LOCK = asyncio.Lock()
@@ -218,6 +238,25 @@ CREATE TABLE IF NOT EXISTS rankco_wallet (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE rankco_wallet ADD COLUMN IF NOT EXISTS ads_until BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS rankco_users (
+    id          TEXT PRIMARY KEY,
+    email       TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    pw_hash     TEXT,
+    google_sub  TEXT UNIQUE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS rankco_sessions (
+    th          TEXT PRIMARY KEY,
+    uid         TEXT NOT NULL REFERENCES rankco_users(id) ON DELETE CASCADE,
+    expires     BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rankco_resets (
+    email       TEXT PRIMARY KEY,
+    ch          TEXT NOT NULL,
+    expires     BIGINT NOT NULL,
+    tries       INT NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS rankco_orders (
     ref         TEXT PRIMARY KEY,
     cid         TEXT NOT NULL,
@@ -717,6 +756,8 @@ def clean_color(color: str) -> str:
 def clean_cid(value) -> str:
     """Anonymous, browser-generated player id (used only for the leader board)."""
     v = value if isinstance(value, str) else ""
+    if v.startswith("u_"):                           # "u_..." ids belong to signed-in accounts and are only ever set by the server
+        return ""
     return v if 8 <= len(v) <= 64 and re.fullmatch(r"[A-Za-z0-9_-]+", v) else ""
 
 
@@ -967,11 +1008,11 @@ async def health(deep: int = 0):
 
 
 @app.post("/api/rooms")
-async def create_room(body: RoomIn):
+async def create_room(body: RoomIn, authorization: Optional[str] = Header(None)):
     if len(ROOMS) >= MAX_ROOMS:
         raise HTTPException(503, "Server is busy, try again in a minute")
     token = secrets.token_urlsafe(24)
-    seat = {"name": clean_name(body.name, "Player 1"), "color": clean_color(body.color), "token": token, "cid": clean_cid(body.cid)}
+    seat = {"name": clean_name(body.name, "Player 1"), "color": clean_color(body.color), "token": token, "cid": await seat_cid(authorization, body.cid)}
     meta = {"watch": bool(body.watch)}
     for _ in range(30):
         code = new_code()
@@ -983,7 +1024,7 @@ async def create_room(body: RoomIn):
 
 
 @app.post("/api/rooms/{code}/join")
-async def join_room(code: str, body: RoomIn):
+async def join_room(code: str, body: RoomIn, authorization: Optional[str] = Header(None)):
     room = await get_room(code)
     if not room:
         raise HTTPException(404, "Room not found - check the code")
@@ -998,7 +1039,7 @@ async def join_room(code: str, body: RoomIn):
         if name.lower() == host["name"].lower():
             name = name[:12] + " 2"
         token = secrets.token_urlsafe(24)
-        cid = clean_cid(body.cid)
+        cid = await seat_cid(authorization, body.cid)
         room.seats.append({"name": name, "color": color, "token": token, "cid": cid if cid != host.get("cid") else ""})
         room.status = "playing"
         room.cfg = {
@@ -1015,9 +1056,10 @@ async def join_room(code: str, body: RoomIn):
 
 
 @app.get("/api/leaderboard")
-async def leaderboard(limit: int = 20, me: str = ""):
-    """Top players by Elo rating (everyone starts at 1000).  `me` = the browser's anonymous id, to get its own rank."""
-    return await board_top(limit, clean_cid(me))
+async def leaderboard(limit: int = 20, me: str = "", authorization: Optional[str] = Header(None)):
+    """Top players by Elo rating (everyone starts at 1000).  `me` = the browser's anonymous id (or the signed-in account) to get its own rank."""
+    u = await user_from_header(authorization)
+    return await board_top(limit, ("u_" + u["id"]) if u else clean_cid(me))
 
 
 @app.get("/api/updates")
@@ -1199,7 +1241,7 @@ async def handle_action(room: Room, seat: int, ws: WebSocket, msg: dict):
         if nxt is None:                              # not a legal move in this position
             await send_safe(ws, {"type": "reject", "reason": "illegal"})
             return
-        if topup and not await wallet_spend(room.seats[seat].get("cid", ""), action["n"]):
+        if topup and not (room.seats[seat].get("cid", "").startswith("u_") and await wallet_spend(room.seats[seat]["cid"], action["n"])):
             await send_safe(ws, {"type": "reject", "reason": "wallet"})
             return
         room.game = nxt
@@ -1267,6 +1309,299 @@ async def handle_rtc(room: Room, seat: int, ws: WebSocket, msg: dict):
             await send_safe(ws, {"type": "rtc", "kind": "unavailable"})
         return
     await send_safe(other, out)
+
+
+# ----------------------------------------------------------------------------- accounts
+def hash_pw(pw: str) -> str:
+    salt = secrets.token_bytes(16)
+    h = hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return "scrypt$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(h).decode()
+
+
+def check_pw(pw: str, stored: Optional[str]) -> bool:
+    try:
+        kind, salt, h = (stored or "").split("$")
+        if kind != "scrypt":
+            return False
+        calc = hashlib.scrypt(pw.encode(), salt=base64.b64decode(salt), n=2**14, r=8, p=1, dklen=32)
+        return hmac.compare_digest(calc, base64.b64decode(h))
+    except Exception:
+        return False
+
+
+def sha(x: str) -> str:
+    return hashlib.sha256(x.encode()).hexdigest()
+
+
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
+AUTH_RATE: "dict[str, list]" = {}
+
+
+def throttle(key: str, limit: int, per: float):
+    now = time.time()
+    lst = [t for t in AUTH_RATE.get(key, []) if now - t < per]
+    if len(lst) >= limit:
+        raise HTTPException(429, "Too many attempts - please wait a few minutes")
+    AUTH_RATE[key] = lst + [now]
+    if len(AUTH_RATE) > 20000:
+        AUTH_RATE.clear()
+
+
+def client_ip(req: Request) -> str:
+    fwd = req.headers.get("x-forwarded-for", "")
+    return (fwd.split(",")[0].strip() if fwd else (req.client.host if req.client else "?")) or "?"
+
+
+async def user_by(field: str, value: str) -> Optional[dict]:
+    if POOL:
+        try:
+            row = await POOL.fetchrow(f"SELECT id, email, name, pw_hash, google_sub FROM rankco_users WHERE {field}=$1", value)
+            return dict(row) if row else None
+        except Exception:
+            log.exception("user read failed")
+            raise HTTPException(503, "Accounts are temporarily unavailable")
+    return next((u for u in USERS.values() if u.get(field) == value), None)
+
+
+async def user_create(email: str, name: str, pw_hash: Optional[str], google_sub: Optional[str] = None) -> dict:
+    u = {"id": secrets.token_hex(16), "email": email, "name": name, "pw_hash": pw_hash, "google_sub": google_sub}
+    if POOL:
+        try:
+            await POOL.execute("INSERT INTO rankco_users(id,email,name,pw_hash,google_sub) VALUES($1,$2,$3,$4,$5)",
+                               u["id"], email, name, pw_hash, google_sub)
+        except asyncpg.UniqueViolationError:
+            raise HTTPException(409, "That email already has an account - sign in instead") from None
+        except Exception:
+            log.exception("user insert failed")
+            raise HTTPException(503, "Accounts are temporarily unavailable") from None
+    else:
+        if any(x["email"] == email for x in USERS.values()):
+            raise HTTPException(409, "That email already has an account - sign in instead")
+        USERS[u["id"]] = u
+    return u
+
+
+async def user_update(uid: str, **fields):
+    if POOL:
+        sets = ", ".join(f"{k}=${i + 2}" for i, k in enumerate(fields))
+        await db_exec(f"UPDATE rankco_users SET {sets} WHERE id=$1", uid, *fields.values())
+    elif uid in USERS:
+        USERS[uid].update(fields)
+
+
+async def session_create(uid: str) -> str:
+    tok = secrets.token_urlsafe(32)
+    exp = int(time.time() + SESSION_DAYS * 86400)
+    if POOL:
+        await db_exec("INSERT INTO rankco_sessions(th,uid,expires) VALUES($1,$2,$3)", sha(tok), uid, exp)
+    else:
+        SESSIONS[sha(tok)] = {"uid": uid, "expires": exp}
+    return tok
+
+
+async def user_from_header(authorization: Optional[str]) -> Optional[dict]:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    th = sha(authorization[7:].strip())
+    uid = None
+    if POOL:
+        try:
+            row = await POOL.fetchrow("SELECT uid FROM rankco_sessions WHERE th=$1 AND expires>$2", th, int(time.time()))
+            uid = row["uid"] if row else None
+        except Exception:
+            log.exception("session read failed")
+            return None
+    else:
+        ss = SESSIONS.get(th)
+        uid = ss["uid"] if ss and ss["expires"] > time.time() else None
+    if not uid:
+        return None
+    if POOL:
+        return await user_by("id", uid)
+    return USERS.get(uid)
+
+
+async def require_user(authorization: Optional[str]) -> dict:
+    u = await user_from_header(authorization)
+    if not u:
+        raise HTTPException(401, "Please sign in")
+    return u
+
+
+async def seat_cid(authorization: Optional[str], anon_cid) -> str:
+    """Leader-board / wallet identity of a player: the account when signed in, otherwise the anonymous browser id."""
+    u = await user_from_header(authorization)
+    return ("u_" + u["id"]) if u else clean_cid(anon_cid)
+
+
+def public_user(u: dict) -> dict:
+    return {"id": u["id"], "email": u["email"], "name": u["name"]}
+
+
+def clean_email(e) -> str:
+    e = (e or "").strip().lower()[:120] if isinstance(e, str) else ""
+    if not EMAIL_RE.match(e):
+        raise HTTPException(400, "Enter a valid email address")
+    return e
+
+
+def clean_password(p) -> str:
+    if not isinstance(p, str) or not 8 <= len(p) <= 128:
+        raise HTTPException(400, "Password must be 8 to 128 characters")
+    return p
+
+
+def send_mail(to: str, subject: str, text: str):
+    host = SMTP_HOST
+    msg = EmailMessage()
+    msg["From"] = os.getenv("SMTP_FROM", os.getenv("SMTP_USER", "no-reply@rankco.app"))
+    msg["To"], msg["Subject"] = to, subject
+    msg.set_content(text)
+    port = int(os.getenv("SMTP_PORT", "587"))
+    ctx = ssl.create_default_context()
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, context=ctx, timeout=20) as sm:
+            if os.getenv("SMTP_USER"):
+                sm.login(os.getenv("SMTP_USER"), os.getenv("SMTP_PASS", ""))
+            sm.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=20) as sm:
+            sm.starttls(context=ctx)
+            if os.getenv("SMTP_USER"):
+                sm.login(os.getenv("SMTP_USER"), os.getenv("SMTP_PASS", ""))
+            sm.send_message(msg)
+
+
+class RegIn(BaseModel):
+    email: str = ""
+    password: str = ""
+    name: str = ""
+
+
+class GoogleIn(BaseModel):
+    credential: str = ""
+
+
+class ResetIn(BaseModel):
+    email: str = ""
+    code: str = ""
+    password: str = ""
+
+
+@app.get("/api/auth/config")
+async def auth_config():
+    return {"google_client_id": GOOGLE_CLIENT_ID, "email_reset": bool(SMTP_HOST)}
+
+
+@app.post("/api/auth/register")
+async def auth_register(body: RegIn, req: Request):
+    throttle("reg:" + client_ip(req), 10, 3600)
+    email, pw = clean_email(body.email), clean_password(body.password)
+    name = clean_name(body.name, "") or email.split("@")[0][:18]
+    u = await user_create(email, name, await asyncio.to_thread(hash_pw, pw))
+    return {"token": await session_create(u["id"]), "user": public_user(u)}
+
+
+@app.post("/api/auth/login")
+async def auth_login(body: RegIn, req: Request):
+    email = clean_email(body.email)
+    throttle("login:" + client_ip(req), 30, 900)
+    throttle("loginmail:" + email, 10, 900)
+    u = await user_by("email", email)
+    ok = await asyncio.to_thread(check_pw, body.password or "", u.get("pw_hash") if u else "scrypt$AAAA$AAAA")
+    if not u or not ok:
+        raise HTTPException(401, "Wrong email or password")
+    return {"token": await session_create(u["id"]), "user": public_user(u)}
+
+
+@app.post("/api/auth/google")
+async def auth_google(body: GoogleIn, req: Request):
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(503, "Google sign-in is not set up")
+    throttle("google:" + client_ip(req), 30, 900)
+    def _tokeninfo() -> dict:
+        try:
+            with urllib.request.urlopen("https://oauth2.googleapis.com/tokeninfo?id_token=" + urllib.request.quote(body.credential[:4000], safe=""), timeout=15) as r:
+                return json.loads(r.read().decode() or "{}")
+        except Exception:
+            return {}
+    info = await asyncio.to_thread(_tokeninfo)
+    if info.get("aud") != GOOGLE_CLIENT_ID or str(info.get("email_verified")).lower() != "true" or not info.get("sub") or not info.get("email"):
+        raise HTTPException(401, "Google sign-in failed")
+    email = clean_email(info["email"])
+    u = await user_by("google_sub", info["sub"]) or await user_by("email", email)
+    if u is None:
+        u = await user_create(email, clean_name(info.get("given_name") or info.get("name") or "", "") or email.split("@")[0][:18], None, info["sub"])
+    elif not u.get("google_sub"):
+        await user_update(u["id"], google_sub=info["sub"])
+    return {"token": await session_create(u["id"]), "user": public_user(u)}
+
+
+@app.get("/api/auth/me")
+async def auth_me(authorization: Optional[str] = Header(None)):
+    return {"user": public_user(await require_user(authorization))}
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(authorization: Optional[str] = Header(None)):
+    if authorization and authorization.lower().startswith("bearer "):
+        th = sha(authorization[7:].strip())
+        if POOL:
+            await db_exec("DELETE FROM rankco_sessions WHERE th=$1", th)
+        SESSIONS.pop(th, None)
+    return {"ok": True}
+
+
+@app.post("/api/auth/forgot")
+async def auth_forgot(body: RegIn, req: Request):
+    if not SMTP_HOST:
+        raise HTTPException(503, "Password reset by email is not set up yet - contact support")
+    email = clean_email(body.email)
+    throttle("forgot:" + client_ip(req), 10, 3600)
+    throttle("forgotmail:" + email, 3, 3600)
+    u = await user_by("email", email)
+    if u:
+        code = f"{secrets.randbelow(1000000):06d}"
+        rec = {"ch": sha(email + code), "expires": int(time.time() + 900), "tries": 0}
+        RESETS[email] = rec
+        await db_exec("INSERT INTO rankco_resets(email,ch,expires,tries) VALUES($1,$2,$3,0) "
+                      "ON CONFLICT (email) DO UPDATE SET ch=$2, expires=$3, tries=0", email, rec["ch"], rec["expires"])
+        try:
+            await asyncio.to_thread(send_mail, email, "Your RANKCO password reset code",
+                                    f"Your RANKCO password reset code is {code}\n\nIt works for 15 minutes. If you did not ask for it, ignore this email - your account is safe.")
+        except Exception:
+            log.exception("could not send reset email")
+            raise HTTPException(502, "Could not send the email - try again later") from None
+    return {"ok": True}                # same answer whether or not the account exists
+
+
+@app.post("/api/auth/reset")
+async def auth_reset(body: ResetIn, req: Request):
+    email, pw = clean_email(body.email), clean_password(body.password)
+    throttle("reset:" + client_ip(req), 20, 3600)
+    rec = RESETS.get(email)
+    if rec is None and POOL:
+        row = await POOL.fetchrow("SELECT ch, expires, tries FROM rankco_resets WHERE email=$1", email)
+        rec = dict(row) if row else None
+    if not rec or rec["expires"] < time.time() or rec["tries"] >= 5:
+        raise HTTPException(400, "That code has expired - ask for a new one")
+    if not hmac.compare_digest(rec["ch"], sha(email + re.sub(r"\D", "", body.code))):
+        rec["tries"] += 1
+        RESETS[email] = rec
+        await db_exec("UPDATE rankco_resets SET tries=$2 WHERE email=$1", email, rec["tries"])
+        raise HTTPException(400, "That code is not right")
+    u = await user_by("email", email)
+    if not u:
+        raise HTTPException(400, "That code has expired - ask for a new one")
+    await user_update(u["id"], pw_hash=await asyncio.to_thread(hash_pw, pw))
+    RESETS.pop(email, None)
+    await db_exec("DELETE FROM rankco_resets WHERE email=$1", email)
+    if POOL:                                           # sign out everywhere else
+        await db_exec("DELETE FROM rankco_sessions WHERE uid=$1", u["id"])
+    else:
+        for k in [k for k, v in SESSIONS.items() if v["uid"] == u["id"]]:
+            SESSIONS.pop(k, None)
+    return {"token": await session_create(u["id"]), "user": public_user(u)}
 
 
 # ----------------------------------------------------------------------------- store: wallet, orders, Pesapal
@@ -1449,7 +1784,6 @@ async def verify_order(o: dict) -> dict:
 
 
 class OrderIn(BaseModel):
-    cid: str = ""
     item: str = ""
     email: str = ""
     phone: str = ""
@@ -1457,7 +1791,6 @@ class OrderIn(BaseModel):
 
 
 class CidIn(BaseModel):
-    cid: str = ""
     n: int = 0
 
 
@@ -1472,19 +1805,15 @@ async def store():
 
 
 @app.get("/api/wallet")
-async def wallet(cid: str = ""):
-    c = clean_cid(cid)
-    if not c:
-        raise HTTPException(400, "Missing client id")
+async def wallet(authorization: Optional[str] = Header(None)):
+    c = "u_" + (await require_user(authorization))["id"]
     async with MONEY_LOCK:
         return wallet_view(await wallet_get(c))
 
 
 @app.post("/api/wallet/daily")
-async def wallet_daily(body: CidIn):
-    c = clean_cid(body.cid)
-    if not c:
-        raise HTTPException(400, "Missing client id")
+async def wallet_daily(body: CidIn, authorization: Optional[str] = Header(None)):
+    c = "u_" + (await require_user(authorization))["id"]
     async with MONEY_LOCK:
         w = await wallet_get(c)
         if w["pro_until"] <= time.time():
@@ -1498,9 +1827,9 @@ async def wallet_daily(body: CidIn):
 
 
 @app.post("/api/wallet/spend")
-async def wallet_spend_route(body: CidIn):
-    c = clean_cid(body.cid)
-    if not c or not 1 <= body.n <= TOPUP_MAX:
+async def wallet_spend_route(body: CidIn, authorization: Optional[str] = Header(None)):
+    c = "u_" + (await require_user(authorization))["id"]
+    if not 1 <= body.n <= TOPUP_MAX:
         raise HTTPException(400, "Bad request")
     if not await wallet_spend(c, body.n):
         raise HTTPException(402, "Not enough coins in your wallet")
@@ -1509,15 +1838,14 @@ async def wallet_spend_route(body: CidIn):
 
 
 @app.post("/api/pay/order")
-async def pay_order(body: OrderIn):
-    cid = clean_cid(body.cid)
+async def pay_order(body: OrderIn, authorization: Optional[str] = Header(None)):
+    user = await require_user(authorization)
+    cid = "u_" + user["id"]
     kind, it = item_of(body.item)
-    if not cid or not it:
+    if not it:
         raise HTTPException(400, "Unknown item")
-    email = body.email.strip()[:120]
+    email = user["email"]
     phone = re.sub(r"[^0-9+]", "", body.phone)[:20]
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) and len(phone) < 7:
-        raise HTTPException(400, "Enter a valid email address")
     now = time.time()
     hist = [t for t in ORDER_RATE.get(cid, []) if now - t < 3600]
     if len(hist) >= 12:
@@ -1546,9 +1874,10 @@ async def pay_order(body: OrderIn):
 
 
 @app.get("/api/pay/status")
-async def pay_status(ref: str = ""):
+async def pay_status(ref: str = "", authorization: Optional[str] = Header(None)):
+    user = await require_user(authorization)
     o = await order_get(re.sub(r"[^A-Za-z0-9]", "", ref)[:40])
-    if not o:
+    if not o or o["cid"] != "u_" + user["id"]:
         raise HTTPException(404, "Order not found")
     await verify_order(o)
     async with MONEY_LOCK:
@@ -1723,13 +2052,13 @@ def unique_name(t: Tournament, name: str) -> str:
 
 
 @app.post("/api/tournaments")
-async def create_tournament(body: TourIn):
+async def create_tournament(body: TourIn, authorization: Optional[str] = Header(None)):
     if len(TOURS) >= MAX_TOURS:
         raise HTTPException(503, "Server is busy, try again in a minute")
     if body.size not in TOUR_SIZES:
         raise HTTPException(400, "A tournament has 4 or 8 players")
     token = secrets.token_urlsafe(24)
-    me = {"name": clean_name(body.name, "Player 1"), "color": clean_color(body.color), "token": token, "cid": clean_cid(body.cid)}
+    me = {"name": clean_name(body.name, "Player 1"), "color": clean_color(body.color), "token": token, "cid": await seat_cid(authorization, body.cid)}
     for _ in range(30):
         code = new_code()
         if code in TOURS:
@@ -1750,7 +2079,7 @@ async def peek_tournament(code: str):
 
 
 @app.post("/api/tournaments/{code}/join")
-async def join_tournament(code: str, body: TourIn):
+async def join_tournament(code: str, body: TourIn, authorization: Optional[str] = Header(None)):
     t = await get_tour(code)
     if not t:
         raise HTTPException(404, "Tournament not found - check the code")
@@ -1761,7 +2090,7 @@ async def join_tournament(code: str, body: TourIn):
         if idx is None:
             raise HTTPException(409, "That tournament is full")
         token = secrets.token_urlsafe(24)
-        cid = clean_cid(body.cid)
+        cid = await seat_cid(authorization, body.cid)
         if cid and any(p and p.get("cid") == cid for p in t.players):
             cid = ""                                     # same browser twice: counts for the first seat only
         t.players[idx] = {"name": unique_name(t, clean_name(body.name, f"Player {idx + 1}")), "color": clean_color(body.color),
