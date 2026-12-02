@@ -46,6 +46,25 @@ Features (all over the same WebSocket style as before)
                    When the bracket is full the server creates every match room itself, and creates the next round
                    as soon as both semi-finalists are known.  A player who is absent for 5 minutes forfeits.
 
+  * STORE (v2.1)   coin packs + Pro subscription paid through PESAPAL (card / mobile money), wallet per anonymous client id
+                     GET  /api/store                     price list
+                     GET  /api/wallet?cid=               {coins, pro, pro_until, daily}
+                     POST /api/wallet/daily              Pro members claim PRO_DAILY_COINS once a day
+                     POST /api/wallet/spend              take coins out of the wallet (offline games add them to the match)
+                     POST /api/pay/order                 {cid,item,email,return_url} -> {ref, redirect_url}   (Pesapal checkout)
+                     GET  /api/pay/status?ref=           asks Pesapal, credits the wallet once, returns the wallet
+                     GET  /api/pay/ipn                   Pesapal instant payment notification (credits the wallet once)
+                   Online matches: WebSocket message {"type":"action","action":{"type":"topup","n":5}} moves coins from the
+                   wallet into the match (logged like every other move).  Not allowed in tournament matches.
+
+Pesapal environment variables (never put the keys in the code)
+  PESAPAL_CONSUMER_KEY / PESAPAL_CONSUMER_SECRET   your Pesapal API 3.0 credentials
+  PESAPAL_ENV        "live" (default) or "sandbox"
+  PESAPAL_CURRENCY   default USD (must be a currency enabled on your Pesapal account)
+  PESAPAL_IPN_ID     optional - if empty the server registers its own IPN url once (needs PUBLIC_URL)
+  PUBLIC_URL         this server's public https address (Render sets RENDER_EXTERNAL_URL, which is used when this is empty)
+  SITE_URL           optional - address of the game page (Vercel) Pesapal sends the player back to; default = the page that started the payment
+
 If DATABASE_URL is missing or Neon is unreachable the server keeps working in memory only.
 """
 import asyncio
@@ -60,6 +79,9 @@ import re
 import secrets
 import time
 import unicodedata
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -79,13 +101,13 @@ DISCONNECTS = (WebSocketDisconnect, WebSocketDisconnected)
 log = logging.getLogger("rankco")
 logging.basicConfig(level=logging.INFO)
 
-SERVER_VERSION = "2.0"
+SERVER_VERSION = "2.1"
 COLORS = ["blue", "red", "green", "orange"]            # same order as the engine
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # no 0/O/1/I
 CODE_LEN = 5
 ALLOWED_ACTIONS = {
     "roll", "enter", "enter_pay", "move", "unfreeze", "unfreeze_pay",
-    "freeze", "recover", "pass", "setback_pay", "setback_accept",
+    "freeze", "recover", "pass", "setback_pay", "setback_accept", "topup",
 }
 RTC_KINDS = {"offer", "answer", "ice", "hangup", "decline", "busy"}
 MAX_ROOMS = 5000
@@ -98,6 +120,26 @@ MEMORY_TTL = 6 * 3600           # drop idle rooms from memory after 6 h (they st
 DB_TTL_DAYS = 3                 # delete rooms / tournaments from Neon after 3 days without activity
 NOSHOW_SECONDS = int(os.getenv("TOUR_NOSHOW_SECONDS", "300"))   # tournament: a player absent this long forfeits the match
 TOUR_SIZES = (4, 8)
+TOPUP_MAX = 50                  # most coins moved from the wallet into a match at once
+
+# ---- store: price list (the server is the only authority on what is charged) ------------------------------------
+COIN_PACKS = {
+    "starter":  {"name": "Starter",  "coins": 25,   "usd": 0.99},
+    "bronze":   {"name": "Bronze",   "coins": 130,  "usd": 4.99},
+    "silver":   {"name": "Silver",   "coins": 280,  "usd": 9.99},
+    "gold":     {"name": "Gold",     "coins": 600,  "usd": 19.99},
+    "platinum": {"name": "Platinum", "coins": 1500, "usd": 49.99},
+}
+SUBS = {
+    "month": {"name": "1 month",  "days": 30,  "usd": 0.99},
+    "six":   {"name": "6 months", "days": 182, "usd": 4.99},
+    "year":  {"name": "1 year",   "days": 365, "usd": 9.99},
+}
+PRO_DAILY_COINS = 5             # Pro members can claim this many wallet coins once a day
+PP_KEY = os.getenv("PESAPAL_CONSUMER_KEY", "").strip()
+PP_SECRET = os.getenv("PESAPAL_CONSUMER_SECRET", "").strip()
+PP_BASE = "https://cybqa.pesapal.com/pesapalv3" if os.getenv("PESAPAL_ENV", "live").lower().startswith("sand") else "https://pay.pesapal.com/v3"
+PP_CURRENCY = os.getenv("PESAPAL_CURRENCY", "USD").strip().upper() or "USD"
 ELO_START, ELO_K = 1000, 32
 STARTED = time.time()
 
@@ -113,6 +155,11 @@ POOL: Optional[asyncpg.Pool] = None
 ROOMS: "dict[str, Room]" = {}
 TOURS: "dict[str, Tournament]" = {}
 BOARD: "dict[str, dict]" = {}
+WALLET: "dict[str, dict]" = {}
+ORDERS: "dict[str, dict]" = {}
+MONEY_LOCK = asyncio.Lock()
+PP_TOKEN = {"t": "", "exp": 0.0}
+PP_IPN = {"id": os.getenv("PESAPAL_IPN_ID", "").strip()}
 LOAD_LOCK = asyncio.Lock()
 DB_LOCK = asyncio.Lock()
 
@@ -155,6 +202,25 @@ CREATE INDEX IF NOT EXISTS rankco_board_rating ON rankco_board(rating DESC);
 CREATE TABLE IF NOT EXISTS rankco_tours (
     code        TEXT PRIMARY KEY,
     data        JSONB NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS rankco_wallet (
+    cid         TEXT PRIMARY KEY,
+    coins       INT    NOT NULL DEFAULT 0,
+    pro_until   BIGINT NOT NULL DEFAULT 0,
+    last_daily  TEXT   NOT NULL DEFAULT '',
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS rankco_orders (
+    ref         TEXT PRIMARY KEY,
+    cid         TEXT NOT NULL,
+    item        TEXT NOT NULL,
+    amount      NUMERIC(10,2) NOT NULL,
+    currency    TEXT NOT NULL,
+    tracking_id TEXT,
+    status      TEXT NOT NULL DEFAULT 'PENDING',
+    credited    BOOLEAN NOT NULL DEFAULT false,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS rankco_chat (
@@ -393,6 +459,12 @@ def eng_apply(state, action, dice=None):
     if s["phase"] == "over":
         return None
     typ, tix = action.get("type"), action.get("token")
+    if typ == "topup":                    # coins bought / claimed in the store; any time, never changes turn or phase
+        n, who = action.get("n"), action.get("pid")
+        if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= TOPUP_MAX or not isinstance(who, int) or not 0 <= who < len(s["players"]):
+            return None
+        s["players"][who]["coins"] += n
+        return s
     if not any(o["type"] == typ and ("token" not in o or o["token"] == tix) for o in eng_options(s)):
         return None
     pi = s["awaiting"] if s["phase"] == "setback" else s["turn"]
@@ -645,6 +717,9 @@ def clean_action(a) -> Optional[dict]:
     if not isinstance(a, dict) or a.get("type") not in ALLOWED_ACTIONS:
         return None
     out = {"type": a["type"]}
+    if a["type"] == "topup":
+        n = a.get("n")
+        return {"type": "topup", "n": n} if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= TOPUP_MAX else None
     if "token" in a:
         t = a["token"]
         if isinstance(t, bool) or t not in (0, 1):
@@ -1103,13 +1178,22 @@ async def handle_action(room: Room, seat: int, ws: WebSocket, msg: dict):
         if seq != len(room.log):                     # stale / duplicate / out of order
             await send_safe(ws, {"type": "reject", "reason": "seq", "expected": len(room.log)})
             return
-        if room.game["awaiting"] != pid:             # not this player's decision
+        topup = action["type"] == "topup"
+        if topup:
+            action["pid"] = pid
+            if room.meta.get("tcode"):               # no bought coins in tournament matches
+                await send_safe(ws, {"type": "reject", "reason": "tournament"})
+                return
+        elif room.game["awaiting"] != pid:           # not this player's decision
             await send_safe(ws, {"type": "reject", "reason": "turn"})
             return
         dice = secrets.randbelow(6) + 1 if action["type"] == "roll" else None
         nxt = eng_apply(room.game, action, dice)
         if nxt is None:                              # not a legal move in this position
             await send_safe(ws, {"type": "reject", "reason": "illegal"})
+            return
+        if topup and not await wallet_spend(room.seats[seat].get("cid", ""), action["n"]):
+            await send_safe(ws, {"type": "reject", "reason": "wallet"})
             return
         room.game = nxt
         entry = {"seq": seq, "pid": pid, "action": action, "dice": dice}
@@ -1176,6 +1260,300 @@ async def handle_rtc(room: Room, seat: int, ws: WebSocket, msg: dict):
             await send_safe(ws, {"type": "rtc", "kind": "unavailable"})
         return
     await send_safe(other, out)
+
+
+# ----------------------------------------------------------------------------- store: wallet, orders, Pesapal
+def today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+async def wallet_get(cid: str) -> dict:
+    w = WALLET.get(cid)
+    if w is None:
+        w = {"coins": 0, "pro_until": 0, "last_daily": ""}
+        if POOL:
+            try:
+                row = await POOL.fetchrow("SELECT coins, pro_until, last_daily FROM rankco_wallet WHERE cid=$1", cid)
+                if row:
+                    w = dict(row)
+            except Exception:
+                log.exception("wallet read failed")
+        if len(WALLET) > 20000 and POOL:
+            WALLET.clear()
+        WALLET[cid] = w
+    return w
+
+
+async def wallet_save(cid: str, w: dict):
+    await db_exec(
+        "INSERT INTO rankco_wallet(cid,coins,pro_until,last_daily,updated_at) VALUES($1,$2,$3,$4,now()) "
+        "ON CONFLICT (cid) DO UPDATE SET coins=$2, pro_until=$3, last_daily=$4, updated_at=now()",
+        cid, w["coins"], w["pro_until"], w["last_daily"])
+
+
+def wallet_view(w: dict) -> dict:
+    pro = w["pro_until"] > time.time()
+    return {"coins": w["coins"], "pro": pro, "pro_until": w["pro_until"] if pro else 0, "daily": pro and w["last_daily"] != today(),
+            "daily_coins": PRO_DAILY_COINS}
+
+
+async def wallet_spend(cid: str, n: int) -> bool:
+    if not cid or n < 1:
+        return False
+    async with MONEY_LOCK:
+        w = await wallet_get(cid)
+        if w["coins"] < n:
+            return False
+        w["coins"] -= n
+        await wallet_save(cid, w)
+        return True
+
+
+def money(x) -> str:
+    return f"{float(x):.2f}"
+
+
+def item_of(item: str):
+    if item in COIN_PACKS:
+        return "coins", COIN_PACKS[item]
+    if item in SUBS:
+        return "sub", SUBS[item]
+    return None, None
+
+
+async def order_get(ref: str) -> Optional[dict]:
+    o = ORDERS.get(ref)
+    if o is None and POOL:
+        try:
+            row = await POOL.fetchrow("SELECT ref, cid, item, amount, currency, tracking_id, status, credited FROM rankco_orders WHERE ref=$1", ref)
+            if row:
+                o = dict(row)
+                o["amount"] = money(o["amount"])
+                ORDERS[ref] = o
+        except Exception:
+            log.exception("order read failed")
+    return o
+
+
+async def order_save(o: dict):
+    await db_exec(
+        "INSERT INTO rankco_orders(ref,cid,item,amount,currency,tracking_id,status,credited,updated_at) VALUES($1,$2,$3,$4::numeric,$5,$6,$7,$8,now()) "
+        "ON CONFLICT (ref) DO UPDATE SET tracking_id=$6, status=$7, credited=$8, updated_at=now()",
+        o["ref"], o["cid"], o["item"], o["amount"], o["currency"], o.get("tracking_id"), o["status"], o["credited"])
+
+
+async def credit_order(o: dict, info: dict) -> bool:
+    """Called with Pesapal's own transaction status.  Adds the coins / Pro time exactly once, only when the amount is right."""
+    async with MONEY_LOCK:
+        if o["credited"]:
+            return False
+        code = info.get("status_code")
+        desc = str(info.get("payment_status_description", "")).upper()
+        if code in (2, 3) or desc in ("FAILED", "REVERSED", "INVALID"):
+            o["status"] = desc or "FAILED"
+            await order_save(o)
+            return False
+        if not (code == 1 or desc == "COMPLETED"):
+            return False
+        try:
+            paid_ok = abs(float(info.get("amount", 0)) - float(o["amount"])) < 0.005 and str(info.get("currency", o["currency"])).upper() == o["currency"]
+        except (TypeError, ValueError):
+            paid_ok = False
+        if not paid_ok:
+            log.error("order %s: Pesapal amount/currency does not match - not credited (%s)", o["ref"], info)
+            o["status"] = "MISMATCH"
+            await order_save(o)
+            return False
+        kind, it = item_of(o["item"])
+        w = await wallet_get(o["cid"])
+        if kind == "coins":
+            w["coins"] += it["coins"]
+        else:
+            w["pro_until"] = int(max(w["pro_until"], time.time()) + it["days"] * 86400)
+        o["credited"], o["status"] = True, "COMPLETED"
+        await wallet_save(o["cid"], w)
+        await order_save(o)
+        return True
+
+
+def _http(method: str, url: str, body, token: str) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Accept": "application/json", "Content-Type": "application/json", "User-Agent": "RankcoServer/2.1",
+        **({"Authorization": f"Bearer {token}"} if token else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            return json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        txt = e.read().decode(errors="replace")[:300]
+        log.error("Pesapal HTTP %s on %s: %s", e.code, url.split("/v3")[-1], txt)
+        raise HTTPException(502, "The payment provider refused the request") from None
+    except Exception:
+        log.exception("Pesapal request failed")
+        raise HTTPException(502, "Could not reach the payment provider") from None
+
+
+async def pp_call(method: str, path: str, body=None, auth: bool = True) -> dict:
+    token = await pp_token() if auth else ""
+    return await asyncio.to_thread(_http, method, PP_BASE + path, body, token)
+
+
+async def pp_token() -> str:
+    if PP_TOKEN["t"] and time.time() < PP_TOKEN["exp"]:
+        return PP_TOKEN["t"]
+    if not (PP_KEY and PP_SECRET):
+        raise HTTPException(503, "Payments are not set up on the server yet")
+    r = await asyncio.to_thread(_http, "POST", PP_BASE + "/api/Auth/RequestToken", {"consumer_key": PP_KEY, "consumer_secret": PP_SECRET}, "")
+    if not r.get("token"):
+        log.error("Pesapal token error: %s", r.get("error") or r.get("message"))
+        raise HTTPException(502, "Payment provider login failed - check the Pesapal keys")
+    PP_TOKEN.update(t=r["token"], exp=time.time() + 240)
+    return PP_TOKEN["t"]
+
+
+async def pp_ipn_id() -> str:
+    if PP_IPN["id"]:
+        return PP_IPN["id"]
+    base = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if not base.startswith("https://"):
+        raise HTTPException(503, "Set PUBLIC_URL (this server's https address) or PESAPAL_IPN_ID")
+    r = await pp_call("POST", "/api/URLSetup/RegisterIPN", {"url": base + "/api/pay/ipn", "ipn_notification_type": "GET"})
+    if not r.get("ipn_id"):
+        log.error("Pesapal IPN registration failed: %s", r)
+        raise HTTPException(502, "Could not register the payment notification address")
+    PP_IPN["id"] = r["ipn_id"]
+    return PP_IPN["id"]
+
+
+async def verify_order(o: dict) -> dict:
+    """Asks Pesapal what really happened to the order (never trusts the browser) and credits it if paid."""
+    if not o.get("tracking_id"):
+        return o
+    if not o["credited"]:
+        info = await pp_call("GET", "/api/Transactions/GetTransactionStatus?orderTrackingId=" + urllib.request.quote(o["tracking_id"]))
+        await credit_order(o, info)
+    return o
+
+
+class OrderIn(BaseModel):
+    cid: str = ""
+    item: str = ""
+    email: str = ""
+    phone: str = ""
+    return_url: str = ""
+
+
+class CidIn(BaseModel):
+    cid: str = ""
+    n: int = 0
+
+
+ORDER_RATE: "dict[str, list]" = {}
+
+
+@app.get("/api/store")
+async def store():
+    return {"currency": PP_CURRENCY, "enabled": bool(PP_KEY and PP_SECRET), "daily_coins": PRO_DAILY_COINS,
+            "coins": [{"id": k, **v} for k, v in COIN_PACKS.items()], "subs": [{"id": k, **v} for k, v in SUBS.items()]}
+
+
+@app.get("/api/wallet")
+async def wallet(cid: str = ""):
+    c = clean_cid(cid)
+    if not c:
+        raise HTTPException(400, "Missing client id")
+    async with MONEY_LOCK:
+        return wallet_view(await wallet_get(c))
+
+
+@app.post("/api/wallet/daily")
+async def wallet_daily(body: CidIn):
+    c = clean_cid(body.cid)
+    if not c:
+        raise HTTPException(400, "Missing client id")
+    async with MONEY_LOCK:
+        w = await wallet_get(c)
+        if w["pro_until"] <= time.time():
+            raise HTTPException(403, "Daily coins are for Pro members")
+        if w["last_daily"] == today():
+            raise HTTPException(409, "You already claimed today's coins")
+        w["coins"] += PRO_DAILY_COINS
+        w["last_daily"] = today()
+        await wallet_save(c, w)
+        return wallet_view(w)
+
+
+@app.post("/api/wallet/spend")
+async def wallet_spend_route(body: CidIn):
+    c = clean_cid(body.cid)
+    if not c or not 1 <= body.n <= TOPUP_MAX:
+        raise HTTPException(400, "Bad request")
+    if not await wallet_spend(c, body.n):
+        raise HTTPException(402, "Not enough coins in your wallet")
+    async with MONEY_LOCK:
+        return {"ok": True, **wallet_view(await wallet_get(c))}
+
+
+@app.post("/api/pay/order")
+async def pay_order(body: OrderIn):
+    cid = clean_cid(body.cid)
+    kind, it = item_of(body.item)
+    if not cid or not it:
+        raise HTTPException(400, "Unknown item")
+    email = body.email.strip()[:120]
+    phone = re.sub(r"[^0-9+]", "", body.phone)[:20]
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) and len(phone) < 7:
+        raise HTTPException(400, "Enter a valid email address")
+    now = time.time()
+    hist = [t for t in ORDER_RATE.get(cid, []) if now - t < 3600]
+    if len(hist) >= 12:
+        raise HTTPException(429, "Too many payment attempts - try again later")
+    ORDER_RATE[cid] = hist + [now]
+    site = (os.getenv("SITE_URL") or body.return_url or "").strip()
+    if not re.match(r"^https?://[^\s]+$", site):
+        raise HTTPException(400, "Missing return address")
+    site = site.split("#")[0].split("?")[0]
+    ref = "RK" + secrets.token_hex(8).upper()
+    amount = money(it["usd"])
+    desc = (f"RANKCO {it['name']} coin pack ({it['coins']} coins)" if kind == "coins" else f"RANKCO Pro - {it['name']}")[:100]
+    ipn = await pp_ipn_id()
+    res = await pp_call("POST", "/api/Transactions/SubmitOrderRequest", {
+        "id": ref, "currency": PP_CURRENCY, "amount": float(amount), "description": desc,
+        "callback_url": f"{site}?paid={ref}", "notification_id": ipn,
+        "billing_address": {"email_address": email, "phone_number": phone, "first_name": "RANKCO", "last_name": "Player"}})
+    if not res.get("redirect_url") or not res.get("order_tracking_id"):
+        log.error("Pesapal order rejected: %s", res)
+        raise HTTPException(502, "The payment provider could not start the payment")
+    o = {"ref": ref, "cid": cid, "item": body.item, "amount": amount, "currency": PP_CURRENCY,
+         "tracking_id": res["order_tracking_id"], "status": "PENDING", "credited": False}
+    ORDERS[ref] = o
+    await order_save(o)
+    return {"ref": ref, "redirect_url": res["redirect_url"]}
+
+
+@app.get("/api/pay/status")
+async def pay_status(ref: str = ""):
+    o = await order_get(re.sub(r"[^A-Za-z0-9]", "", ref)[:40])
+    if not o:
+        raise HTTPException(404, "Order not found")
+    await verify_order(o)
+    async with MONEY_LOCK:
+        w = wallet_view(await wallet_get(o["cid"]))
+    return {"ref": o["ref"], "item": o["item"], "status": o["status"], "credited": o["credited"], "wallet": w}
+
+
+@app.api_route("/api/pay/ipn", methods=["GET", "POST"])
+async def pay_ipn(OrderTrackingId: str = "", OrderMerchantReference: str = "", OrderNotificationType: str = "IPNCHANGE"):
+    """Pesapal calls this when a payment changes.  The browser never decides - we ask Pesapal for the status ourselves."""
+    ref = re.sub(r"[^A-Za-z0-9]", "", OrderMerchantReference)[:40]
+    o = await order_get(ref)
+    if o:
+        try:
+            await verify_order(o)
+        except HTTPException:
+            pass
+    return {"orderNotificationType": OrderNotificationType, "orderTrackingId": OrderTrackingId,
+            "orderMerchantReference": OrderMerchantReference, "status": 200}
 
 
 # ----------------------------------------------------------------------------- tournaments
