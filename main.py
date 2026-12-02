@@ -135,7 +135,7 @@ SUBS = {
     "six":   {"name": "6 months", "days": 182, "usd": 4.99},
     "year":  {"name": "1 year",   "days": 365, "usd": 9.99},
 }
-PRO_DAILY_COINS = 5             # Pro members can claim this many wallet coins once a day
+PRO_DAILY_COINS = 2             # Pro members can claim this many wallet coins once a day
 PP_KEY = os.getenv("PESAPAL_CONSUMER_KEY", "").strip()
 PP_SECRET = os.getenv("PESAPAL_CONSUMER_SECRET", "").strip()
 PP_BASE = "https://cybqa.pesapal.com/pesapalv3" if os.getenv("PESAPAL_ENV", "live").lower().startswith("sand") else "https://pay.pesapal.com/v3"
