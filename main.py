@@ -132,6 +132,7 @@ COIN_PACKS = {
 }
 SUBS = {
     "month": {"name": "1 month",  "days": 30,  "usd": 0.99},
+    "three": {"name": "3 months", "days": 91,  "usd": 2.99},
     "six":   {"name": "6 months", "days": 182, "usd": 4.99},
     "year":  {"name": "1 year",   "days": 365, "usd": 9.99},
 }
