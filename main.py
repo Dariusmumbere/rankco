@@ -136,6 +136,11 @@ SUBS = {
     "six":   {"name": "6 months", "days": 182, "usd": 4.99},
     "year":  {"name": "1 year",   "days": 365, "usd": 9.99},
 }
+ADS = {                         # "Remove ads": one year, or permanent (days = None)
+    "adsyear":    {"name": "Remove ads - 1 year", "days": 365, "usd": 1.99},
+    "adsforever": {"name": "Remove ads - permanent", "days": None, "usd": 4.99},
+}
+FOREVER = 4102444800            # 2100-01-01: "permanent" is stored as this timestamp
 PRO_DAILY_COINS = 2             # Pro members can claim this many wallet coins once a day
 PP_KEY = os.getenv("PESAPAL_CONSUMER_KEY", "").strip()
 PP_SECRET = os.getenv("PESAPAL_CONSUMER_SECRET", "").strip()
@@ -212,6 +217,7 @@ CREATE TABLE IF NOT EXISTS rankco_wallet (
     last_daily  TEXT   NOT NULL DEFAULT '',
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE rankco_wallet ADD COLUMN IF NOT EXISTS ads_until BIGINT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS rankco_orders (
     ref         TEXT PRIMARY KEY,
     cid         TEXT NOT NULL,
@@ -1271,10 +1277,10 @@ def today() -> str:
 async def wallet_get(cid: str) -> dict:
     w = WALLET.get(cid)
     if w is None:
-        w = {"coins": 0, "pro_until": 0, "last_daily": ""}
+        w = {"coins": 0, "pro_until": 0, "last_daily": "", "ads_until": 0}
         if POOL:
             try:
-                row = await POOL.fetchrow("SELECT coins, pro_until, last_daily FROM rankco_wallet WHERE cid=$1", cid)
+                row = await POOL.fetchrow("SELECT coins, pro_until, last_daily, ads_until FROM rankco_wallet WHERE cid=$1", cid)
                 if row:
                     w = dict(row)
             except Exception:
@@ -1287,14 +1293,16 @@ async def wallet_get(cid: str) -> dict:
 
 async def wallet_save(cid: str, w: dict):
     await db_exec(
-        "INSERT INTO rankco_wallet(cid,coins,pro_until,last_daily,updated_at) VALUES($1,$2,$3,$4,now()) "
-        "ON CONFLICT (cid) DO UPDATE SET coins=$2, pro_until=$3, last_daily=$4, updated_at=now()",
-        cid, w["coins"], w["pro_until"], w["last_daily"])
+        "INSERT INTO rankco_wallet(cid,coins,pro_until,last_daily,ads_until,updated_at) VALUES($1,$2,$3,$4,$5,now()) "
+        "ON CONFLICT (cid) DO UPDATE SET coins=$2, pro_until=$3, last_daily=$4, ads_until=$5, updated_at=now()",
+        cid, w["coins"], w["pro_until"], w["last_daily"], w.get("ads_until", 0))
 
 
 def wallet_view(w: dict) -> dict:
     pro = w["pro_until"] > time.time()
-    return {"coins": w["coins"], "pro": pro, "pro_until": w["pro_until"] if pro else 0, "daily": pro and w["last_daily"] != today(),
+    ads = w.get("ads_until", 0)
+    return {"ads": ads > time.time(), "ads_forever": ads >= FOREVER, "ads_until": ads if 0 < ads < FOREVER else 0,
+            "coins": w["coins"], "pro": pro, "pro_until": w["pro_until"] if pro else 0, "daily": pro and w["last_daily"] != today(),
             "daily_coins": PRO_DAILY_COINS}
 
 
@@ -1319,6 +1327,8 @@ def item_of(item: str):
         return "coins", COIN_PACKS[item]
     if item in SUBS:
         return "sub", SUBS[item]
+    if item in ADS:
+        return "ads", ADS[item]
     return None, None
 
 
@@ -1369,6 +1379,8 @@ async def credit_order(o: dict, info: dict) -> bool:
         w = await wallet_get(o["cid"])
         if kind == "coins":
             w["coins"] += it["coins"]
+        elif kind == "ads":
+            w["ads_until"] = FOREVER if it["days"] is None else int(min(FOREVER, max(w.get("ads_until", 0), time.time()) + it["days"] * 86400))
         else:
             w["pro_until"] = int(max(w["pro_until"], time.time()) + it["days"] * 86400)
         o["credited"], o["status"] = True, "COMPLETED"
@@ -1455,7 +1467,8 @@ ORDER_RATE: "dict[str, list]" = {}
 @app.get("/api/store")
 async def store():
     return {"currency": PP_CURRENCY, "enabled": bool(PP_KEY and PP_SECRET), "daily_coins": PRO_DAILY_COINS,
-            "coins": [{"id": k, **v} for k, v in COIN_PACKS.items()], "subs": [{"id": k, **v} for k, v in SUBS.items()]}
+            "coins": [{"id": k, **v} for k, v in COIN_PACKS.items()], "subs": [{"id": k, **v} for k, v in SUBS.items()],
+            "ads": [{"id": k, **v} for k, v in ADS.items()]}
 
 
 @app.get("/api/wallet")
@@ -1516,7 +1529,7 @@ async def pay_order(body: OrderIn):
     site = site.split("#")[0].split("?")[0]
     ref = "RK" + secrets.token_hex(8).upper()
     amount = money(it["usd"])
-    desc = (f"RANKCO {it['name']} coin pack ({it['coins']} coins)" if kind == "coins" else f"RANKCO Pro - {it['name']}")[:100]
+    desc = (f"RANKCO {it['name']} coin pack ({it['coins']} coins)" if kind == "coins" else f"RANKCO {it['name']}" if kind == "ads" else f"RANKCO Pro - {it['name']}")[:100]
     ipn = await pp_ipn_id()
     res = await pp_call("POST", "/api/Transactions/SubmitOrderRequest", {
         "id": ref, "currency": PP_CURRENCY, "amount": float(amount), "description": desc,
